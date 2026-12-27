@@ -144,7 +144,7 @@ agwatch summary --json
 
 | Flag | Description |
 |---|---|
-| `--watch` | Auto-refresh usage data every 3 seconds |
+| `--watch` | Auto-refresh usage data, 3 seconds after the last refresh finished |
 | `--provider-debug` | Enable provider debug logging in non-interactive contexts |
 | `--provider-startup-timeout-ms <ms>` | Timeout for background provider loading during startup |
 | `--provider-manual-timeout-ms <ms>` | Timeout for manual provider refresh actions |
@@ -327,9 +327,11 @@ Cookies with past expiry timestamps are filtered out automatically on every load
 
 ## Pricing
 
-Model pricing is fetched from the LiteLLM pricing database and cached locally.
+Every model is priced by its own id. Two public price lists are merged and cached locally, covering more than 3,000 models:
 
-- Source: `https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json`
+- LiteLLM: `https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json`
+- models.dev: `https://models.dev/api.json`
+- Shipped copy: `data/pricing.json`, used when neither can be reached
 - Cache file: `~/.config/agwatch/pricing-cache.json`
 - Cache TTL: `24 hours`
 
@@ -337,9 +339,14 @@ Behavior:
 
 1. `agwatch` uses cached prices when the cache is still fresh.
 2. It fetches fresh prices when the cache is stale.
-3. If fetching fails, it falls back to the last cached pricing.
-4. If no pricing is available, unknown costs resolve to `$0`.
-5. If a source record already contains a non-zero cost, that stored cost is used.
+3. If fetching fails, it falls back to the newer of the last cached pricing and the shipped copy.
+4. When both lists have a model, the maker's price is used before a reseller's.
+5. Long-prompt rates, one-hour cache writes, and `-fast` models are priced at their own rates when the lists have them.
+6. A model newer than the lists uses the closest version of the same line, for example the latest listed Opus.
+7. A model with no known price counts as `$0`, and `agwatch summary` names it.
+8. If a source record already contains a non-zero cost, that stored cost is used.
+
+Costs are estimates at API prices, not what a subscription charges you.
 
 ## Summary Output
 
@@ -376,16 +383,16 @@ The text summary includes:
 Reads session, message, and tool-call data from local OpenCode storage.
 
 - SQLite is preferred when available
-- SQLite is read through `sql.js`
+- SQLite is read through Node.js's built-in SQLite, with `sql.js` as the fallback on older Node.js 22 releases
 - Explicit legacy JSON configurations and standard JSON fallback discovery are supported
 
 ### Claude Code
 
-Reads local JSONL project logs from the Claude Code projects directory.
+Reads local JSONL project logs from the Claude Code projects directory, including subagent logs. Claude Code writes one API call on several lines; each call is counted once.
 
 ### Codex
 
-Reads local JSONL session logs from the Codex sessions directory.
+Reads local JSONL session logs from the Codex sessions directory. Cached tokens are reported separately from input.
 
 ## Architecture
 
@@ -455,6 +462,14 @@ npm test
 ```
 
 Tests use Node.js's built-in test runner and rebuild from a clean `dist/` directory first.
+
+### Update the Shipped Price List
+
+```bash
+npm run update-prices
+```
+
+Run this before a release. It rewrites `data/pricing.json` from both price lists.
 
 ### Run Locally
 

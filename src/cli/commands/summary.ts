@@ -1,7 +1,7 @@
 import type { TimeRange } from '../../domain/types.js';
 import { resolveTimeRange } from '../../config/ranges.js';
 import { loadUsageEvents } from '../../services/load-usage-events.js';
-import { aggregateSummary } from '../../services/aggregate-summary.js';
+import { aggregateSummary, findUnpricedModels } from '../../services/aggregate-summary.js';
 import { aggregateByDay, aggregateByProject, aggregateByActivity, aggregateByModel, aggregateByTool, aggregateByShellCommand, aggregateByMcpServer } from '../../services/aggregate-panels.js';
 import { renderSummaryText } from '../../output/summary-text.js';
 import { renderSummaryJson } from '../../output/summary-json.js';
@@ -49,10 +49,13 @@ export async function runSummary(opts: {
       tools,
       shellCommands,
       mcpServers,
+      findUnpricedModels(events),
     );
     console.log(output);
   } else {
     const output = renderSummaryText(filter.label, summary, dailyActivity, byProject, byActivity, byModel);
     console.log(output);
+    const unpriced = findUnpricedModels(events);
+    if (unpriced.length > 0) console.log(`\nNo price found, counted as $0: ${unpriced.join(', ')}`);
   }
 }

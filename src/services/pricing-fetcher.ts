@@ -1,241 +1,132 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import https from 'node:https';
+import { fileURLToPath } from 'node:url';
 import { getPricingCacheFile } from '../utils/paths.js';
-import { nonNegativeNumber } from '../utils/numbers.js';
+import {
+  buildPricingIndex,
+  costOf,
+  resolvePricing,
+  type ModelPricing,
+  type PricingIndex,
+  type PricingSources,
+  type TokenCounts,
+} from './model-pricing.js';
 
-const PRICING_URL = 'https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json';
+export type { ModelPricing, PricingIndex } from './model-pricing.js';
+
+const LITELLM_URL = 'https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json';
+const MODELS_DEV_URL = 'https://models.dev/api.json';
 const CACHE_FILE = getPricingCacheFile();
+// Shipped with the package, for first runs without a network connection.
+const BUNDLED_FILE = fileURLToPath(new URL('../../data/pricing.json', import.meta.url));
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
-const CACHE_SCHEMA_VERSION = 2;
+const FETCH_TIMEOUT_MS = 15_000;
+export const PRICING_SCHEMA_VERSION = 3;
 
-export interface ModelPricing {
-  input: number;
-  output: number;
-  cachedInput: number;
-  cachedWrite: number;
-}
+type PricingFile = { pricing: PricingIndex; ts: number };
 
-type LiteLLMEntry = {
-  input_cost_per_token?: number;
-  output_cost_per_token?: number;
-  cache_read_input_token_cost?: number;
-  cache_creation_input_token_cost?: number;
-  mode?: string;
-  litellm_provider?: string;
-};
-
-type LiteLLMPricing = Record<string, LiteLLMEntry>;
-
-const MODEL_KEY_MAP: Record<string, string[]> = {
-  'openai/gpt-5.5':       ['gpt-5.5'],
-  'openai/gpt-5.4':       ['gpt-5.4'],
-  'openai/gpt-5-codex':   ['gpt-5-codex'],
-  'openai/gpt-5.3-codex': ['gpt-5.3-codex'],
-  'openai/gpt-5':         ['gpt-5'],
-  'openai/gpt-4.1':       ['gpt-4.1'],
-  'openai/gpt-4o':        ['gpt-4o'],
-  'openai/gpt-4':         ['gpt-4'],
-  'openai/o3':            ['o3'],
-  'openai/o3-mini':       ['o3-mini'],
-  'openai/o4-mini':       ['o4-mini'],
-  'openai/o4':            ['o4'],
-  'anthropic/claude-opus-4':     ['claude-opus-4-1', 'claude-opus-4-0', 'claude-opus-4-20250514', 'claude-opus-4-1-20250805'],
-  'anthropic/claude-sonnet-4':   ['claude-sonnet-4-5', 'claude-sonnet-4-5-20250929', 'claude-sonnet-4-20250514'],
-  'anthropic/claude-3.5-sonnet': ['anthropic.claude-3-5-sonnet-20241022-v2:0', 'anthropic.claude-3-5-sonnet-20240620-v1:0'],
-  'anthropic/claude-3.5-haiku':  ['anthropic.claude-3-5-haiku-20241022-v1:0'],
-  'anthropic/claude-3-opus':     ['claude-3-opus-20240229'],
-  'anthropic/claude':            ['claude-sonnet-4-5'],
-  'google/gemini-2.5-pro':   ['gemini-2.5-pro'],
-  'google/gemini-2.5-flash': ['gemini-2.5-flash'],
-  'google/gemini':           ['gemini-2.5-pro'],
-  'xai/grok':                ['xai/grok-4', 'xai/grok-3', 'xai/grok-2'],
-  'glm-5.1':                 ['zai/glm-5'],
-  'kimi-k2.6':            ['moonshot/kimi-k2.6'],
-  'minimax-m2.5':         ['minimax.minimax-m2.5', 'openrouter/minimax/minimax-m2.5'],
-  'qwen3.6-plus':         ['openrouter/qwen/qwen3.6-plus'],
-};
-
-let cachedPricing: Record<string, ModelPricing> | null = null;
+let cachedPricing: PricingIndex | null = null;
 let cachedTimestamp: number | null = null;
+let resolved = new Map<string, ModelPricing | null>();
 
-function fetchJson(url: string, redirects = 0): Promise<LiteLLMPricing> {
-  return new Promise((resolve, reject) => {
-    const req = https.get(url, { timeout: 15000 }, (res) => {
-      if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-        res.resume();
-        if (redirects >= 5) {
-          reject(new Error('Too many pricing redirects'));
-          return;
-        }
-        try {
-          fetchJson(new URL(res.headers.location, url).toString(), redirects + 1).then(resolve, reject);
-        } catch (err) {
-          reject(err);
-        }
-        return;
-      }
-      if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
-        res.resume();
-        reject(new Error(`Pricing request failed (${res.statusCode ?? 'unknown'})`));
-        return;
-      }
-      const chunks: Buffer[] = [];
-      res.on('data', (c: Buffer) => chunks.push(c));
-      res.on('end', () => {
-        try {
-          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-        } catch (e) {
-          reject(e);
-        }
-      });
-      res.on('error', reject);
-    });
-    req.on('error', reject);
-    req.on('timeout', () => { req.destroy(); reject(new Error('timeout')); });
+function usePricing(file: PricingFile): PricingIndex {
+  cachedPricing = file.pricing;
+  cachedTimestamp = file.ts;
+  resolved = new Map();
+  return file.pricing;
+}
+
+async function fetchJson<T>(url: string): Promise<T> {
+  const res = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+  if (!res.ok) throw new Error(`Pricing request failed (${res.status})`);
+  return await res.json() as T;
+}
+
+/** Download both price lists. One of them failing is fine; both failing throws. */
+export async function downloadPricing({ requireAll = false } = {}): Promise<PricingIndex> {
+  const [liteLLM, modelsDev] = await Promise.allSettled([
+    fetchJson<NonNullable<PricingSources['liteLLM']>>(LITELLM_URL),
+    fetchJson<NonNullable<PricingSources['modelsDev']>>(MODELS_DEV_URL),
+  ]);
+  const failed = [liteLLM, modelsDev].find((result) => result.status === 'rejected');
+  if (requireAll && failed) throw failed.reason;
+  const pricing = buildPricingIndex({
+    liteLLM: liteLLM.status === 'fulfilled' ? liteLLM.value : undefined,
+    modelsDev: modelsDev.status === 'fulfilled' ? modelsDev.value : undefined,
   });
+  if (Object.keys(pricing).length === 0) throw new Error('No usable pricing response');
+  return pricing;
 }
 
-function normalizePricing(value: unknown): ModelPricing | null {
-  if (!value || typeof value !== 'object') return null;
-  const entry = value as Partial<ModelPricing>;
-  const input = nonNegativeNumber(entry.input);
-  const output = nonNegativeNumber(entry.output);
-  if (input === 0 && output === 0) return null;
-  const cachedInput = entry.cachedInput == null ? input * 0.1 : nonNegativeNumber(entry.cachedInput);
-  const cachedWrite = entry.cachedWrite == null ? input * 1.25 : nonNegativeNumber(entry.cachedWrite);
-  return { input, output, cachedInput, cachedWrite };
+function isPricing(value: unknown): value is ModelPricing {
+  const entry = value as Partial<ModelPricing> | null;
+  return !!entry && typeof entry === 'object'
+    && [entry.input, entry.output, entry.cachedInput, entry.cachedWrite]
+      .every((price) => typeof price === 'number' && Number.isFinite(price) && price >= 0);
 }
 
-function pricingFromLiteLLMEntry(entry: LiteLLMEntry): ModelPricing | null {
-  if (entry.input_cost_per_token == null || entry.output_cost_per_token == null) return null;
-  const input = nonNegativeNumber(entry.input_cost_per_token);
-  const output = nonNegativeNumber(entry.output_cost_per_token);
-  if (input === 0 && output === 0) return null;
-  const cachedInput = entry.cache_read_input_token_cost == null
-    ? input * 0.1
-    : nonNegativeNumber(entry.cache_read_input_token_cost);
-  const cachedWrite = entry.cache_creation_input_token_cost == null
-    ? input * 1.25
-    : nonNegativeNumber(entry.cache_creation_input_token_cost);
-
-  return { input, output, cachedInput, cachedWrite };
-}
-
-function pricingAliases(key: string): string[] {
-  const aliases = new Set<string>();
-  const lower = key.toLowerCase();
-  aliases.add(lower);
-
-  const slashParts = lower.split('/');
-  const lastSlashPart = slashParts[slashParts.length - 1] ?? lower;
-  aliases.add(lastSlashPart);
-
-  const dotParts = lastSlashPart.split('.');
-  aliases.add(dotParts[dotParts.length - 1] ?? lastSlashPart);
-
-  for (const alias of [...aliases]) {
-    if (alias.endsWith('-free')) aliases.add(alias.slice(0, -5));
-  }
-
-  return [...aliases].filter(Boolean);
-}
-
-function extractPricing(data: LiteLLMPricing): Record<string, ModelPricing> {
-  const result: Record<string, ModelPricing> = {};
-
-  for (const [key, entry] of Object.entries(data)) {
-    const pricing = pricingFromLiteLLMEntry(entry);
-    if (!pricing) continue;
-    for (const alias of pricingAliases(key)) {
-      result[alias] ??= pricing;
-    }
-  }
-
-  for (const [ourModel, litellmKeys] of Object.entries(MODEL_KEY_MAP)) {
-    for (const key of litellmKeys) {
-      const entry = data[key];
-      if (entry) {
-        const pricing = pricingFromLiteLLMEntry(entry);
-        if (!pricing) continue;
-        result[ourModel] = pricing;
-        break;
-      }
-    }
-  }
-
-  return result;
-}
-
-function readCache(): { pricing: Record<string, ModelPricing>; ts: number; schemaVersion?: number } | null {
+function readPricingFile(file: string): PricingFile | null {
   try {
-    if (!fs.existsSync(CACHE_FILE)) return null;
-    const raw = fs.readFileSync(CACHE_FILE, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (!parsed.ts || !parsed.pricing) return null;
-    const pricing: Record<string, ModelPricing> = {};
-    for (const [key, value] of Object.entries(parsed.pricing as Record<string, unknown>)) {
-      const normalized = normalizePricing(value);
-      if (normalized) pricing[key] = normalized;
-    }
-    if (Object.keys(pricing).length === 0) return null;
-    return { ts: Number(parsed.ts), pricing, schemaVersion: Number(parsed.schemaVersion ?? 1) };
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as { schemaVersion?: number; ts?: number; pricing?: object };
+    if (parsed.schemaVersion !== PRICING_SCHEMA_VERSION || !parsed.ts || !parsed.pricing) return null;
+    const pricing = Object.fromEntries(Object.entries(parsed.pricing).filter(([, value]) => isPricing(value))) as PricingIndex;
+    return Object.keys(pricing).length > 0 ? { ts: Number(parsed.ts), pricing } : null;
   } catch {
     return null;
   }
 }
 
-function writeCache(pricing: Record<string, ModelPricing>): void {
+function writeCache(file: PricingFile): void {
   try {
-    const dir = path.dirname(CACHE_FILE);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(CACHE_FILE, JSON.stringify({ schemaVersion: CACHE_SCHEMA_VERSION, ts: Date.now(), pricing }, null, 2), { encoding: 'utf8', mode: 0o600 });
-  } catch {}
+    fs.mkdirSync(path.dirname(CACHE_FILE), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(CACHE_FILE, JSON.stringify({ schemaVersion: PRICING_SCHEMA_VERSION, ...file }), { encoding: 'utf8', mode: 0o600 });
+  } catch { /* prices still work for this run */ }
 }
 
-export async function fetchPricing(force = false): Promise<Record<string, ModelPricing>> {
-  if (!force && cachedPricing && cachedTimestamp) return cachedPricing;
+export async function fetchPricing(force = false): Promise<PricingIndex> {
+  if (!force && cachedPricing) return cachedPricing;
 
-  const cache = readCache();
+  const cache = readPricingFile(CACHE_FILE);
+  if (!force && cache && Date.now() - cache.ts < CACHE_TTL_MS) return usePricing(cache);
 
-  if (!force && cache && cache.schemaVersion === CACHE_SCHEMA_VERSION && Date.now() - cache.ts < CACHE_TTL_MS) {
-    cachedPricing = cache.pricing;
-    cachedTimestamp = cache.ts;
-    return cachedPricing;
-  }
-
+  const bundled = readPricingFile(BUNDLED_FILE);
   try {
-    const data = await fetchJson(PRICING_URL);
-    const pricing = extractPricing(data);
-    if (Object.keys(pricing).length === 0) throw new Error('Pricing response contained no usable models');
-    writeCache(pricing);
-    cachedPricing = pricing;
-    cachedTimestamp = Date.now();
-    return pricing;
+    // Bundled entries underneath keep models that a list has since dropped.
+    const file = { ts: Date.now(), pricing: { ...bundled?.pricing, ...await downloadPricing() } };
+    writeCache(file);
+    return usePricing(file);
   } catch {
-    if (cache) {
-      cachedPricing = cache.pricing;
-      cachedTimestamp = cache.ts;
-      return cache.pricing;
-    }
-    return {};
+    const newest = [cache, bundled].filter((file): file is PricingFile => !!file).sort((a, b) => b.ts - a.ts)[0];
+    return newest ? usePricing(newest) : {};
   }
+}
+
+/** Current price of a model, or null when no list knows it. */
+export function getModelPricing(model: string): ModelPricing | null {
+  if (!cachedPricing) return null;
+  let pricing = resolved.get(model);
+  if (pricing === undefined) {
+    pricing = resolvePricing(model, cachedPricing);
+    resolved.set(model, pricing);
+  }
+  return pricing;
+}
+
+export function estimateCost(model: string, tokens: TokenCounts): number {
+  const pricing = getModelPricing(model);
+  return pricing ? costOf(pricing, tokens) : 0;
 }
 
 export async function refreshPricing(): Promise<void> {
-  cachedPricing = null;
-  cachedTimestamp = null;
   await fetchPricing(true);
 }
 
-export function getCachedPricing(): Record<string, ModelPricing> | null {
+export function getCachedPricing(): PricingIndex | null {
   return cachedPricing;
 }
 
 export function getPricingTimestamp(): number | null {
-  if (cachedTimestamp) return cachedTimestamp;
-  const cache = readCache();
-  return cache?.ts ?? null;
+  return cachedTimestamp ?? readPricingFile(CACHE_FILE)?.ts ?? null;
 }
 
 export function formatPricingDate(ts: number): string {

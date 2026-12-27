@@ -430,7 +430,8 @@ function ModelPanel({ rows, L }: { rows: AggregateRow[]; L: Layout }) {
     { in: 5, out: 5, cache: 6, cost: 6, calls: 6, name: 12 },
   );
   const stripped = rows.map((r) => {
-    const noProvider = r.name.includes('/') ? r.name.split('/').slice(1).join('/') : r.name;
+    // The column is narrow: "claude-opus-5-5" and "claude-opus-5-6" would be cut to the same text.
+    const noProvider = r.name.replace(/^anthropic\/claude-/, '').replace(/^[^/]*\//, '');
     return { ...r, name: noProvider };
   });
   return <TablePanel title="By Model" color={C.pModel} cols={cols} rows={stripped} pw={L.pw} metricKey="costUsd" emptyMsg="No model data" />;
@@ -1111,9 +1112,28 @@ function InteractiveDashboard({ initialData, initialPeriod, initialAgent, refres
 
   useEffect(() => {
     if (!refreshSeconds || refreshSeconds <= 0) return;
-    const id = setInterval(() => reload(period, activeAgent, 'Refreshing usage data...'), refreshSeconds * 1000);
-    return () => clearInterval(id);
-  }, [refreshSeconds, period, activeAgent, reload]);
+    // Keep the current numbers on screen and start the next read only after the
+    // last one ended, so large histories cannot leave the dashboard loading forever.
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const tick = async () => {
+      const generation = reloadGeneration.current;
+      try {
+        const d = await loadDataForRange(period, activeAgent === 'all' ? undefined : activeAgent);
+        if (!stopped && generation === reloadGeneration.current) {
+          dashboardDataRef.current = d;
+          setData(d);
+          if (resizeModeRef.current === 'auto') resizeTerminalForData(d, providerDataRef.current);
+        }
+      } catch { /* try again on the next tick */ }
+      if (!stopped) timer = setTimeout(tick, refreshSeconds * 1000);
+    };
+    timer = setTimeout(tick, refreshSeconds * 1000);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [refreshSeconds, period, activeAgent]);
 
   const switchPeriod = useCallback((p: TimeRange) => {
     if (p === period) return;

@@ -1,8 +1,7 @@
 import type { RawSession, RawMessage, RawPart, UsageEvent } from '../../domain/types.js';
-import { fetchPricing, getCachedPricing, type ModelPricing } from '../../services/pricing-fetcher.js';
+import { displayModel } from '../../services/model-pricing.js';
+import { estimateCost, fetchPricing } from '../../services/pricing-fetcher.js';
 import { nonNegativeNumber } from '../../utils/numbers.js';
-
-export { getCachedPricing } from '../../services/pricing-fetcher.js';
 
 export async function initPricing(): Promise<void> {
   try {
@@ -24,7 +23,6 @@ export function mapToUsageEvents(
     messageParts.set(part.messageId, existing);
   }
 
-  const dynamicPricing = getCachedPricing();
   const events: UsageEvent[] = [];
 
   for (const msg of messages) {
@@ -54,7 +52,7 @@ export function mapToUsageEvents(
       }
     }
 
-    const normalizedModel = normalizeModel(msg.model ?? '');
+    const model = msg.model ?? '';
     const inputTokens = nonNegativeNumber(msg.inputTokens);
     const outputTokens = nonNegativeNumber(msg.outputTokens);
     const cachedTokens = nonNegativeNumber(msg.cachedTokens);
@@ -68,12 +66,14 @@ export function mapToUsageEvents(
       project: normalizeProject(session.project),
       activity: 'General',
       provider: normalizeProvider(msg.provider ?? ''),
-      model: normalizedModel,
+      model: displayModel(model),
       inputTokens,
       outputTokens,
       cachedTokens,
       writtenTokens,
-      costUsd: storedCost > 0 ? storedCost : estimateCost(normalizedModel, inputTokens, outputTokens, cachedTokens, writtenTokens, dynamicPricing),
+      costUsd: storedCost > 0 ? storedCost : estimateCost(model, {
+        input: inputTokens, output: outputTokens, cached: cachedTokens, written: writtenTokens,
+      }),
       callCount: 1,
       toolNames: toolNames.length > 0 ? toolNames : undefined,
       toolName: toolNames[0],
@@ -102,41 +102,6 @@ function normalizeProvider(provider: string): string {
   if (lower.includes('xai') || lower.includes('x-ai')) return 'xai';
   if (lower.includes('zai')) return 'zai';
   return provider || 'unknown';
-}
-
-function normalizeModel(model: string): string {
-  const lower = (model ?? '').toLowerCase();
-
-  if (lower.includes('gpt-5.5')) return 'openai/gpt-5.5';
-  if (lower.includes('gpt-5.4')) return 'openai/gpt-5.4';
-  if (lower.includes('gpt-5.3-codex')) return 'openai/gpt-5.3-codex';
-  if (lower.includes('gpt-5')) return 'openai/gpt-5';
-  if (lower.includes('gpt-4.1')) return 'openai/gpt-4.1';
-  if (lower.includes('gpt-4o')) return 'openai/gpt-4o';
-  if (lower.includes('gpt-4')) return 'openai/gpt-4';
-  if (lower.includes('o3-mini')) return 'openai/o3-mini';
-  if (lower.includes('o3')) return 'openai/o3';
-  if (lower.includes('o4-mini')) return 'openai/o4-mini';
-  if (lower.includes('o4')) return 'openai/o4';
-
-  if (lower.includes('claude-opus-4')) return 'anthropic/claude-opus-4';
-  if (lower.includes('claude-sonnet-4')) return 'anthropic/claude-sonnet-4';
-  if (lower.includes('claude-3.5-sonnet') || lower.includes('claude-3-5-sonnet')) return 'anthropic/claude-3.5-sonnet';
-  if (lower.includes('claude-3.5-haiku') || lower.includes('claude-3-5-haiku')) return 'anthropic/claude-3.5-haiku';
-  if (lower.includes('claude-3-opus')) return 'anthropic/claude-3-opus';
-  if (lower.includes('claude')) return 'anthropic/claude';
-
-  if (lower.includes('gemini-2.5-pro')) return 'google/gemini-2.5-pro';
-  if (lower.includes('gemini-2.5-flash')) return 'google/gemini-2.5-flash';
-  if (lower.includes('gemini-2')) return 'google/gemini-2';
-  if (lower.includes('gemini')) return 'google/gemini';
-
-  if (lower.includes('grok')) return 'xai/grok';
-  if (lower.includes('kimi-k2.6')) return 'kimi-k2.6';
-  if (lower.includes('minimax-m2.5')) return 'minimax-m2.5';
-  if (lower.includes('qwen3.6-plus')) return 'qwen3.6-plus';
-
-  return lower || 'unknown';
 }
 
 function normalizeToolName(name: string): string {
@@ -172,21 +137,4 @@ function normalizeMcpServer(name: string): string {
     return parts[0] ?? name;
   }
   return name;
-}
-
-function estimateCost(
-  model: string,
-  inputTokens: number,
-  outputTokens: number,
-  cachedTokens: number,
-  writtenTokens: number,
-  dynamicPricing: Record<string, ModelPricing> | null,
-): number {
-  if (!dynamicPricing || !dynamicPricing[model]) return 0;
-  const p = dynamicPricing[model];
-  const safeInput = nonNegativeNumber(inputTokens);
-  const safeOutput = nonNegativeNumber(outputTokens);
-  const safeCached = nonNegativeNumber(cachedTokens);
-  const safeWritten = nonNegativeNumber(writtenTokens);
-  return nonNegativeNumber(safeInput * p.input + safeOutput * p.output + safeCached * p.cachedInput + safeWritten * p.cachedWrite);
 }

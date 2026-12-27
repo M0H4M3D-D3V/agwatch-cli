@@ -1,10 +1,10 @@
 import type { ProviderUsageData } from './types.js';
 import type { ProviderSession } from './session.js';
 import { httpRequest } from './http-client.js';
-import { ProviderScrapeError } from './errors.js';
+import { ProviderScrapeError, toProviderScrapeError } from './errors.js';
 import { CHROME_UA } from './constants.js';
 import type { ProviderUsageLimit } from './types.js';
-import { clampPct } from './format-utils.js';
+import { clampPct, formatDateShort } from './format-utils.js';
 import { extractUsageLimits, legacyFieldsFromLimits } from './usage-limits.js';
 
 type GoUsageWindow = {
@@ -20,7 +20,120 @@ type GoSubscriptionData = {
   [key: string]: GoUsageWindow | undefined;
 };
 
+type ConsoleMeter = {
+  usedMicroCents?: string | number;
+  limitMicroCents?: string | number;
+  resetsAt?: string | null;
+};
+
+const CONSOLE_API = 'https://opencode.ai/console/api';
+const CONSOLE_METERS: Array<[string, string]> = [
+  ['fiveHour', 'Rolling usage'],
+  ['week', 'Weekly'],
+  ['month', 'Monthly'],
+];
+
+/**
+ * OpenCode moved the Go page to its new console in September 2026. Workspaces
+ * that have not moved yet still serve the old page, so it stays as a fallback.
+ */
 export async function fetchOpenCodeGoUsageApi(
+  session: ProviderSession,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<ProviderUsageData> {
+  let consoleError: ProviderScrapeError;
+  try {
+    return await fetchConsoleUsage(session, timeoutMs, signal);
+  } catch (err) {
+    signal?.throwIfAborted();
+    consoleError = toProviderScrapeError(err);
+  }
+  try {
+    return await fetchLegacyPageUsage(session, timeoutMs, signal);
+  } catch {
+    signal?.throwIfAborted();
+    // The old page sends everybody to the login screen now, so its "unauthorized"
+    // says nothing about the session. Only the console's answer counts.
+    throw consoleError;
+  }
+}
+
+async function consoleGet(path: string, session: ProviderSession, timeoutMs: number, signal?: AbortSignal, orgId?: string): Promise<unknown> {
+  const res = await httpRequest({
+    url: `${CONSOLE_API}${path}`,
+    redirect: 'manual',
+    timeoutMs,
+    signal,
+    headers: {
+      'accept': 'application/json',
+      'cookie': session.cookieHeader,
+      'user-agent': CHROME_UA,
+      ...(orgId ? { 'x-org-id': orgId } : {}),
+    },
+  });
+  if (res.status === 401 || (res.status >= 300 && res.status < 400)) {
+    throw new ProviderScrapeError('unauthorized', `OpenCode console session rejected (${res.status})`, false);
+  }
+  if (res.status === 404) throw new ProviderScrapeError('endpoint_not_found', 'OpenCode console endpoint not found', false);
+  if (!res.ok) throw new ProviderScrapeError('network_error', `OpenCode console request failed (${res.status})`, true);
+  if (res.json === undefined) throw new ProviderScrapeError('payload_invalid', 'OpenCode console returned no JSON', true);
+  return res.json;
+}
+
+async function fetchConsoleUsage(session: ProviderSession, timeoutMs: number, signal?: AbortSignal): Promise<ProviderUsageData> {
+  const orgs = await consoleGet('/orgs', session, timeoutMs, signal);
+  const ids = (Array.isArray(orgs) ? orgs : [])
+    .map((org: { id?: unknown } | null) => org?.id)
+    .filter((id): id is string => typeof id === 'string' && id.length > 0);
+  if (ids.length === 0) throw new ProviderScrapeError('payload_invalid', 'OpenCode workspace id not found', true);
+
+  let failure: ProviderScrapeError | undefined;
+  for (const id of ids) {
+    try {
+      const usage = parseOpenCodeGoConsoleStatus(await consoleGet('/go/status', session, timeoutMs, signal, id));
+      if (usage) return usage;
+    } catch (err) {
+      signal?.throwIfAborted();
+      failure ??= toProviderScrapeError(err);
+    }
+  }
+  throw failure ?? new ProviderScrapeError('not_configured', 'No active OpenCode Go subscription', false);
+}
+
+/** Returns null when the workspace has no Go subscription. */
+export function parseOpenCodeGoConsoleStatus(payload: unknown): ProviderUsageData | null {
+  const access = (payload as { access?: unknown } | null)?.access;
+  if (payload === null || access === null) return null;
+  const meters = (access as { meters?: Record<string, ConsoleMeter | null> } | undefined)?.meters;
+  if (!meters) throw new ProviderScrapeError('payload_invalid', 'OpenCode Go status has no usage meters', true);
+
+  const limits: ProviderUsageLimit[] = [];
+  for (const [id, label] of CONSOLE_METERS) {
+    const used = Number(meters[id]?.usedMicroCents);
+    const limit = Number(meters[id]?.limitMicroCents);
+    if (!Number.isFinite(used) || !(limit > 0)) continue;
+    const resetAt = Date.parse(meters[id]?.resetsAt ?? '');
+    limits.push({
+      id,
+      label,
+      usedPercent: clampPct((used / limit) * 100),
+      resetDate: Number.isFinite(resetAt) ? formatDateShort(new Date(resetAt)) : '--',
+      ...(Number.isFinite(resetAt) ? { resetAt } : {}),
+    });
+  }
+  if (limits.length === 0) throw new ProviderScrapeError('payload_invalid', 'OpenCode Go usage meters not recognised', true);
+  return {
+    providerId: 'opencodego',
+    providerLabel: 'OpenCode Go',
+    color: '#FF8C42',
+    ...legacyFieldsFromLimits(limits),
+    limits,
+    scrapedAt: Date.now(),
+  };
+}
+
+async function fetchLegacyPageUsage(
   session: ProviderSession,
   timeoutMs: number,
   signal?: AbortSignal,

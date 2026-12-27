@@ -1,6 +1,6 @@
 import type { TimeRangeFilter, UsageEvent } from '../../domain/types.js';
 import { resolveClaudePaths } from './paths.js';
-import { parseJsonlFile } from './reader.js';
+import { mergeRepeatedCalls, parseJsonlFile, type ParsedClaudeEntry } from './reader.js';
 import { mapClaudeEntries } from './mapper.js';
 import { initPricing } from '../opencode/mapper.js';
 import type { AgentConfig } from '../../config/agents.js';
@@ -17,12 +17,11 @@ export class ClaudeAdapter {
     const fromMs = range.from.getTime();
     const toMs = range.to.getTime();
 
-    const allEntries = [];
+    const allEntries: ParsedClaudeEntry[] = [];
     for (const file of files) {
-      const entries = await parseJsonlFile(file, fromMs, toMs);
-      allEntries.push(...entries);
+      for (const entry of await parseJsonlFile(file, fromMs, toMs)) allEntries.push(entry);
     }
 
-    return mapClaudeEntries(allEntries, this.agentConfig?.id);
+    return mapClaudeEntries(mergeRepeatedCalls(allEntries), this.agentConfig?.id);
   }
 }

@@ -73,6 +73,8 @@ export type SummaryJsonOutput = {
     from?: string;
     to?: string;
     generatedAt: string;
+    /** Models counted as $0 because no price list knows them. */
+    unpricedModels?: string[];
   };
   summary: SummaryMetrics;
   panels: {

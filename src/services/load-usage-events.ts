@@ -20,18 +20,15 @@ export async function loadUsageEvents(range: TimeRangeFilter, agentId?: string):
     if (agent.type === 'sqlite' || agent.type === 'json') {
       const adapter = new OpenCodeAdapter(agent);
       const raw = await adapter.loadEvents(range);
-      const events = normalize(raw);
-      allEvents.push(...events);
+      for (const event of normalize(raw)) allEvents.push(event);
     } else if (agent.type === 'jsonl' && source === 'claude') {
       const adapter = new ClaudeAdapter(agent);
       const raw = await adapter.loadEvents(range);
-      const events = normalize(raw);
-      allEvents.push(...events);
+      for (const event of normalize(raw)) allEvents.push(event);
     } else if (agent.type === 'jsonl' && source === 'codex') {
       const adapter = new CodexAdapter(agent);
       const raw = await adapter.loadEvents(range);
-      const events = normalize(raw);
-      allEvents.push(...events);
+      for (const event of normalize(raw)) allEvents.push(event);
     }
   }
 

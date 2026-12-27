@@ -2,7 +2,7 @@ import type { TimeRangeFilter, UsageEvent } from '../../domain/types.js';
 import type { AgentConfig } from '../../config/agents.js';
 import { initPricing } from '../opencode/mapper.js';
 import { resolveCodexPaths } from './paths.js';
-import { parseCodexJsonlFile } from './reader.js';
+import { parseCodexJsonlFile, type ParsedCodexEntry } from './reader.js';
 import { mapCodexEntries } from './mapper.js';
 
 export class CodexAdapter {
@@ -16,11 +16,10 @@ export class CodexAdapter {
 
     const fromMs = range.from.getTime();
     const toMs = range.to.getTime();
-    const allEntries = [];
+    const allEntries: ParsedCodexEntry[] = [];
 
     for (const file of files) {
-      const entries = await parseCodexJsonlFile(file, fromMs, toMs);
-      allEntries.push(...entries);
+      for (const entry of await parseCodexJsonlFile(file, fromMs, toMs)) allEntries.push(entry);
     }
 
     return mapCodexEntries(allEntries, this.agentConfig?.id);

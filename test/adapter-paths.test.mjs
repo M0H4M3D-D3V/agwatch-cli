@@ -108,9 +108,9 @@ test('custom JSONL IDs dispatch through their configured source', (t) => {
     dashboard: { resizeMode: 'responsive' },
   }));
   fs.writeFileSync(path.join(configDir, 'pricing-cache.json'), JSON.stringify({
-    schemaVersion: 2,
+    schemaVersion: 3,
     ts: Date.now(),
-    pricing: { 'anthropic/claude-sonnet-4': { input: 0.000001, output: 0.000001, cachedInput: 0, cachedWrite: 0 } },
+    pricing: { 'claude-sonnet-4-5': { input: 0.000001, output: 0.000001, cachedInput: 0, cachedWrite: 0 } },
   }));
 
   const moduleUrl = new URL('../dist/services/load-usage-events.js', import.meta.url).href;

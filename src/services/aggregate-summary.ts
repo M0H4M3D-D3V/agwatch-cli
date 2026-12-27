@@ -1,6 +1,15 @@
 import type { UsageEvent, SummaryMetrics } from '../domain/types.js';
 import { unique } from '../utils/group.js';
 import { nonNegativeNumber } from '../utils/numbers.js';
+import { getModelPricing } from './pricing-fetcher.js';
+
+/** Models that used tokens but have no known price, so they count as $0. */
+export function findUnpricedModels(events: UsageEvent[]): string[] {
+  return unique(events
+    .filter((e) => !(e.costUsd > 0) && e.inputTokens + e.outputTokens + e.cachedTokens + e.writtenTokens > 0)
+    .map((e) => e.model))
+    .filter((model) => !getModelPricing(model));
+}
 
 export function aggregateSummary(events: UsageEvent[]): SummaryMetrics {
   if (events.length === 0) {

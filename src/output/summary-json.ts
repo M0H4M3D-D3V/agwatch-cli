@@ -13,6 +13,7 @@ export function renderSummaryJson(
   tools: AggregateRow[],
   shellCommands: AggregateRow[],
   mcpServers: AggregateRow[],
+  unpricedModels: string[] = [],
 ): string {
   const output: SummaryJsonOutput = {
     metadata: {
@@ -21,6 +22,7 @@ export function renderSummaryJson(
       from,
       to,
       generatedAt: new Date().toISOString(),
+      ...(unpricedModels.length > 0 ? { unpricedModels } : {}),
     },
     summary,
     panels: {

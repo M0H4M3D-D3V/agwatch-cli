@@ -1,4 +1,4 @@
-import { createReadStream } from 'node:fs';
+import fs, { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { filePathToSessionId } from './paths.js';
 import { nonNegativeNumber } from '../../utils/numbers.js';
@@ -28,12 +28,42 @@ export type ParsedCodexEntry = {
   bashCommand?: string;
 };
 
+type CachedFile = { size: number; mtimeMs: number; entries: ParsedCodexEntry[] };
+// Watch mode and range changes re-read only the files that changed.
+const fileCache = new Map<string, CachedFile>();
+
 export async function parseCodexJsonlFile(
   filePath: string,
   fromMs: number,
   toMs: number,
 ): Promise<ParsedCodexEntry[]> {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    return [];
+  }
+  // Session logs only grow, so nothing in this file is newer than its last write.
+  if (stat.mtimeMs < fromMs) return [];
+
+  let cached = fileCache.get(filePath);
+  if (!cached || cached.size !== stat.size || cached.mtimeMs !== stat.mtimeMs) {
+    cached = { size: stat.size, mtimeMs: stat.mtimeMs, entries: await readEntries(filePath) };
+    fileCache.set(filePath, cached);
+  }
+  return cached.entries.filter((entry) => {
+    const ms = Date.parse(entry.timestamp);
+    return ms >= fromMs && ms <= toMs;
+  });
+}
+
+async function readEntries(filePath: string): Promise<ParsedCodexEntry[]> {
+  // Newer Codex versions log each call twice: as a token_count event and as a
+  // token_usage_record. Records are only used for logs that have no events.
   const results: ParsedCodexEntry[] = [];
+  const records: ParsedCodexEntry[] = [];
+  let sawTokenCount = false;
+  let previousTotal: number | undefined;
   const fallbackSessionId = filePathToSessionId(filePath);
   let sessionId = fallbackSessionId;
   let project = '';
@@ -63,7 +93,7 @@ export async function parseCodexJsonlFile(
     }
 
     const payload = asObject(obj.payload) ?? {};
-  const payloadSessionId = stringValue(payload.id) ?? stringValue(payload.session_id) ?? stringValue(payload.sessionId);
+    const payloadSessionId = stringValue(payload.id) ?? stringValue(payload.session_id) ?? stringValue(payload.sessionId);
     if (payloadSessionId && (obj.type === 'session_meta' || !sessionId)) sessionId = payloadSessionId;
 
     const cwd = stringValue(obj.cwd) ?? stringValue(payload.cwd);
@@ -84,26 +114,41 @@ export async function parseCodexJsonlFile(
     const usage = findUsage(obj, payload);
     if (!usage) continue;
 
+    const isRecord = obj.type === 'token_usage_record';
+    if (payload.type === 'token_count') {
+      sawTokenCount = true;
+      // Codex repeats the event when only the rate limits changed.
+      const total = asObject(asObject(payload.info)?.total_token_usage)?.total_tokens;
+      if (typeof total === 'number') {
+        if (total === previousTotal) continue;
+        previousTotal = total;
+      }
+    }
+
     const tools = pendingTools;
     const shellCommands = pendingShellCommands;
     const shellCommand = pendingShellCommand;
-    pendingTools = [];
-    pendingShellCommands = [];
-    pendingShellCommand = undefined;
+    if (!isRecord) {
+      pendingTools = [];
+      pendingShellCommands = [];
+      pendingShellCommand = undefined;
+    }
 
     const ts = obj.timestamp ?? stringValue(payload.timestamp);
     if (!ts) continue;
     const tsMs = new Date(ts).getTime();
-    if (!Number.isFinite(tsMs) || tsMs < fromMs || tsMs > toMs) continue;
+    if (!Number.isFinite(tsMs)) continue;
 
-    const inputTokens = tokenValue(usage, ['input_tokens', 'prompt_tokens', 'inputTokens', 'promptTokens']);
+    const allInput = tokenValue(usage, ['input_tokens', 'prompt_tokens', 'inputTokens', 'promptTokens']);
     const outputTokens = tokenValue(usage, ['output_tokens', 'completion_tokens', 'outputTokens', 'completionTokens']);
     const cachedTokens = cachedTokenValue(usage);
-    const writtenTokens = tokenValue(usage, ['cache_creation_input_tokens', 'cacheWriteInputTokens', 'written_tokens', 'writtenTokens']);
+    const writtenTokens = tokenValue(usage, ['cache_write_input_tokens', 'cache_creation_input_tokens', 'cacheWriteInputTokens', 'written_tokens', 'writtenTokens']);
+    // Codex reports cached tokens as part of the input, so take them out before pricing.
+    const inputTokens = Math.max(0, allInput - cachedTokens - writtenTokens);
 
     if (inputTokens === 0 && outputTokens === 0 && cachedTokens === 0 && writtenTokens === 0) continue;
 
-    results.push({
+    (isRecord ? records : results).push({
       timestamp: ts,
       sessionId,
       project: project || 'unknown',
@@ -112,13 +157,25 @@ export async function parseCodexJsonlFile(
       outputTokens,
       cachedTokens,
       writtenTokens,
-      tools,
-      bashCommands: shellCommands,
+      tools: [...tools],
+      bashCommands: [...shellCommands],
       bashCommand: shellCommand,
     });
   }
 
-  return results;
+  return sawTokenCount ? results : results.concat(withToolsOnce(records));
+}
+
+/** Records do not consume the pending tools, so keep only what is new on each one. */
+function withToolsOnce(records: ParsedCodexEntry[]): ParsedCodexEntry[] {
+  return records.map((record, i) => {
+    const previous = records[i - 1];
+    return !previous ? record : {
+      ...record,
+      tools: record.tools.slice(previous.tools.length),
+      bashCommands: record.bashCommands.slice(previous.bashCommands.length),
+    };
+  });
 }
 
 function asObject(value: unknown): JsonObject | null {
@@ -173,12 +230,13 @@ function extractTool(payload: JsonObject): { name?: string; shellCommand?: strin
   const rawName = stringValue(payload.name) ?? stringValue(payload.tool_name) ?? stringValue(payload.toolName);
   if (!rawName && type !== 'function_call' && type !== 'tool_call') return {};
 
-  const name = rawName ?? type;
+  const namespace = stringValue(payload.namespace);
+  const name = namespace?.startsWith('mcp__') ? `${namespace}__${rawName ?? type}` : rawName ?? type;
   const args = payload.arguments;
   const input = asObject(payload.input);
   const command = typeof args === 'string'
     ? commandFromArguments(args)
-    : stringValue(input?.command);
+    : stringValue(input?.command) ?? commandFromScript(stringValue(payload.input));
 
   return {
     name: normalizeToolName(name),
@@ -196,9 +254,14 @@ function commandFromArguments(raw: string): string | undefined {
   }
 }
 
+/** The newer `exec` tool runs a small script: look for the command it passes to the shell. */
+function commandFromScript(script: string | undefined): string | undefined {
+  return /\bcmd["']?\s*:\s*(["'`])((?:\\.|(?!\1).)+)\1/s.exec(script ?? '')?.[2];
+}
+
 function normalizeToolName(name: string): string {
   const lower = name.toLowerCase().trim();
-  if (lower === 'shell' || lower === 'bash' || lower === 'exec_command' || lower === 'shell_command') return 'Bash';
+  if (lower === 'shell' || lower === 'bash' || lower === 'exec' || lower === 'exec_command' || lower === 'shell_command') return 'Bash';
   if (lower === 'read' || lower === 'fileread' || lower === 'file_read') return 'Read';
   if (lower === 'write' || lower === 'filewrite' || lower === 'file_write') return 'Write';
   if (lower === 'edit' || lower === 'apply_patch') return 'Edit';

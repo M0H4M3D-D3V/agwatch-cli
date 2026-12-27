@@ -74,7 +74,7 @@ export class OpenCodeGoConnector implements ProviderConnector {
         fb.durationMs = Date.now() - fbStart;
         if (fb.error) {
           fb.errorCode = fb.errorCode ?? 'unknown';
-          if (mapped.code === 'unauthorized' || fb.errorCode === 'unauthorized') deleteCookies(this.id);
+          if (mapped.code === 'unauthorized') deleteCookies(this.id);
           recordScrapeMetric({ providerId: this.id, mode, source: 'browser-fallback', durationMs: fb.durationMs, success: false, errorCode: fb.errorCode, at: Date.now() });
         } else {
           recordScrapeMetric({ providerId: this.id, mode, source: 'browser-fallback', durationMs: fb.durationMs, success: true, at: Date.now() });
@@ -99,13 +99,13 @@ export class OpenCodeGoConnector implements ProviderConnector {
 
       await page.goto('https://opencode.ai/auth', { waitUntil: 'networkidle2', timeout: 15000, signal });
       const authRedirectUrl = page.url();
-      const wsMatch = authRedirectUrl.match(/\/workspace\/([^/?#]+)/);
-      if (!wsMatch?.[1]) {
+      const wsMatch = authRedirectUrl.match(/\/(workspace|console)\/((?:wrk|org)_[^/?#]+)/);
+      if (!wsMatch) {
         throw new ProviderScrapeError('unauthorized', 'Could not discover workspace ID from auth redirect', false);
       }
-      const workspaceId = wsMatch[1];
+      const [, section, workspaceId] = wsMatch;
 
-      await page.goto(`https://opencode.ai/workspace/${workspaceId}/go`, { waitUntil: 'networkidle2', timeout: 15000, signal });
+      await page.goto(`https://opencode.ai/${section}/${workspaceId}/go`, { waitUntil: 'networkidle2', timeout: 15000, signal });
 
       return await this.parseDomUsage(page, signal);
     } catch (err) {

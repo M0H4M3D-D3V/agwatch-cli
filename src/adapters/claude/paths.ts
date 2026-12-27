@@ -23,46 +23,40 @@ export function findClaudeProjectDirs(): string[] {
   }
 }
 
-function collectDirectJsonlFiles(dir: string, files: Set<string>): void {
+const MAX_DEPTH = 6;
+
+/** Includes subagent logs, which sit below the session: <project>/<session>/subagents/*.jsonl */
+function collectJsonlFiles(dir: string, files: Set<string>, depth = 0): void {
+  let entries: string[];
   try {
-    for (const entry of fs.readdirSync(dir)) {
-      const full = path.join(dir, entry);
-      if (entry.endsWith('.jsonl') && fs.statSync(full).isFile()) files.add(path.resolve(full));
-    }
+    entries = fs.readdirSync(dir);
   } catch (err) {
     if (err instanceof Error && 'code' in err && (err as NodeJS.ErrnoException).code === 'EACCES') {
       process.stderr.write(`Warning: Permission denied reading ${dir}: ${err.message}\n`);
     }
+    return;
+  }
+  for (const entry of entries) {
+    const full = path.join(dir, entry);
+    try {
+      const stat = fs.statSync(full);
+      if (stat.isDirectory()) {
+        if (depth < MAX_DEPTH) collectJsonlFiles(full, files, depth + 1);
+      } else if (entry.endsWith('.jsonl') && stat.isFile()) {
+        files.add(path.resolve(full));
+      }
+    } catch { /* removed while reading, or a dangling link */ }
   }
 }
 
 export function resolveClaudePaths(agentConfig?: AgentConfig): string[] {
-  if (!agentConfig) {
-    const files = new Set<string>();
-    for (const dir of findClaudeProjectDirs()) collectDirectJsonlFiles(dir, files);
-    return [...files];
-  }
-
   const files = new Set<string>();
-  for (const root of resolveAgentPaths(agentConfig)) {
+  const roots = agentConfig ? resolveAgentPaths(agentConfig) : findClaudeProjectDirs();
+  for (const root of roots) {
     try {
-      const stat = fs.statSync(root);
-      if (stat.isFile()) {
-        if (root.endsWith('.jsonl')) files.add(path.resolve(root));
-        continue;
-      }
-      if (!stat.isDirectory()) continue;
-
-      collectDirectJsonlFiles(root, files);
-      for (const entry of fs.readdirSync(root)) {
-        const child = path.join(root, entry);
-        if (fs.statSync(child).isDirectory()) collectDirectJsonlFiles(child, files);
-      }
-    } catch (err) {
-      if (err instanceof Error && 'code' in err && (err as NodeJS.ErrnoException).code === 'EACCES') {
-        process.stderr.write(`Warning: Permission denied reading ${root}: ${err.message}\n`);
-      }
-    }
+      if (!fs.statSync(root).isFile()) collectJsonlFiles(root, files);
+      else if (root.endsWith('.jsonl')) files.add(path.resolve(root));
+    } catch { /* removed while reading */ }
   }
   return [...files];
 }

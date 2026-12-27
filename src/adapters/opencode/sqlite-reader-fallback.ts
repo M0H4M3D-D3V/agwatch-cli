@@ -1,37 +1,90 @@
 import fs from 'node:fs';
-import initSqlJs, { type Database as SqlJsDatabase } from 'sql.js';
+import { pathToFileURL } from 'node:url';
+import initSqlJs from 'sql.js';
 import type { TimeRangeFilter, RawSession, RawMessage, RawPart } from '../../domain/types.js';
 import { findOpenCodeDbPath } from './paths.js';
 import { nonNegativeNumber } from '../../utils/numbers.js';
 
+type Row = Record<string, unknown>;
+type SqliteHandle = {
+  query(sql: string, params?: Array<string | number>): Iterable<Row>;
+  close(): void;
+};
+
+const ID_CHUNK = 5_000;
+
+/**
+ * Node's built-in SQLite reads pages from disk, so database size does not matter.
+ * `immutable` takes no locks and creates no side files next to OpenCode's database.
+ */
+async function openNative(file: string): Promise<SqliteHandle | null> {
+  const emitWarning = process.emitWarning;
+  try {
+    // Node 22 prints an "experimental" warning on import, which would break the dashboard layout.
+    process.emitWarning = () => {};
+    const { DatabaseSync } = await import('node:sqlite');
+    const url = pathToFileURL(file);
+    url.search = '?mode=ro&immutable=1';
+    const db = new DatabaseSync(url, { readOnly: true });
+    db.prepare('SELECT count(*) FROM sqlite_master').get();
+    return {
+      query: (sql, params = []) => db.prepare(sql).iterate(...params) as Iterable<Row>,
+      close: () => db.close(),
+    };
+  } catch {
+    return null; // older Node 22 without node:sqlite or file URLs
+  } finally {
+    process.emitWarning = emitWarning;
+  }
+}
+
+/** Loads the whole file into memory, which only works below 2 GiB. */
+async function openInMemory(file: string): Promise<SqliteHandle> {
+  const size = fs.statSync(file).size;
+  if (size >= 2 ** 31) {
+    throw new Error(`${file} is larger than 2 GiB; Node.js 22.15 or newer is needed to read it`);
+  }
+  const SQL = await initSqlJs();
+  const db = new SQL.Database(fs.readFileSync(file));
+  return {
+    *query(sql, params = []) {
+      const stmt = db.prepare(sql);
+      try {
+        stmt.bind(params);
+        while (stmt.step()) yield stmt.getAsObject();
+      } finally {
+        stmt.free();
+      }
+    },
+    close: () => db.close(),
+  };
+}
+
 export class SqliteReaderFallback {
-  private db: SqlJsDatabase | null = null;
+  private db: SqliteHandle | null = null;
 
   async open(dbPath?: string): Promise<boolean> {
     const resolvedPath = dbPath ?? findOpenCodeDbPath();
-    if (!resolvedPath) return false;
+    if (!resolvedPath || !fs.existsSync(resolvedPath)) return false;
 
     try {
-      const SQL = await initSqlJs();
-      const fileBuffer = fs.readFileSync(resolvedPath);
-      this.db = new SQL.Database(fileBuffer);
+      this.db = await openNative(resolvedPath) ?? await openInMemory(resolvedPath);
       return true;
-    } catch {
+    } catch (err) {
+      process.stderr.write(`Warning: OpenCode database could not be read: ${err instanceof Error ? err.message : err}\n`);
       return false;
     }
   }
 
   close(): void {
-    if (this.db) {
-      this.db.close();
-      this.db = null;
-    }
+    this.db?.close();
+    this.db = null;
   }
 
   getSessions(): RawSession[] {
     if (!this.db) return [];
     try {
-      const stmt = this.db.prepare(`
+      const rows = this.db.query(`
         SELECT s.id, s.time_created, s.project_id, s.directory, s.title,
                p.name as project_name
         FROM session s
@@ -40,8 +93,7 @@ export class SqliteReaderFallback {
       `);
 
       const sessions: RawSession[] = [];
-      while (stmt.step()) {
-        const row = stmt.getAsObject() as Record<string, unknown>;
+      for (const row of rows) {
         sessions.push({
           id: String(row.id ?? ''),
           createdAt: new Date(Number(row.time_created)).toISOString(),
@@ -53,7 +105,6 @@ export class SqliteReaderFallback {
           },
         });
       }
-      stmt.free();
       return sessions;
     } catch {
       return [];
@@ -65,22 +116,18 @@ export class SqliteReaderFallback {
     try {
       const fromMs = range.from.getTime();
       const toMs = range.to.getTime();
-      const placeholders = sessionIds.map(() => '?').join(',');
-      const stmt = this.db.prepare(`
+      const wanted = new Set(sessionIds);
+      const rows = this.db.query(`
         SELECT id, session_id, time_created, data
         FROM message
-        WHERE session_id IN (${placeholders})
-          AND time_created >= ? AND time_created <= ?
+        WHERE time_created >= ? AND time_created <= ?
         ORDER BY time_created ASC
-      `);
-
-      const params = [...sessionIds, fromMs, toMs];
-      stmt.bind(params);
+      `, [fromMs, toMs]);
 
       const messages: RawMessage[] = [];
 
-      while (stmt.step()) {
-        const row = stmt.getAsObject() as { id: string; session_id: string; time_created: number; data: string };
+      for (const row of rows) {
+        if (!wanted.has(String(row.session_id))) continue;
         try {
           const d = JSON.parse(row.data as string);
 
@@ -95,7 +142,8 @@ export class SqliteReaderFallback {
               model: d.modelID ?? 'unknown',
               provider: d.providerID ?? 'unknown',
               inputTokens: nonNegativeNumber(tokens.input),
-              outputTokens: nonNegativeNumber(tokens.output),
+              // OpenCode keeps reasoning apart from output; providers bill it as output.
+              outputTokens: nonNegativeNumber(tokens.output) + nonNegativeNumber(tokens.reasoning),
               cachedTokens: nonNegativeNumber(cache.read),
               writtenTokens: nonNegativeNumber(cache.write),
               costUsd: nonNegativeNumber(d.cost),
@@ -132,71 +180,40 @@ export class SqliteReaderFallback {
           continue;
         }
       }
-      stmt.free();
       return messages;
     } catch {
       return [];
     }
   }
 
+  /** Tool calls of the given messages. */
   getParts(messageIds: string[]): RawPart[] {
-    if (!this.db || messageIds.length === 0) return [];
+    if (!this.db) return [];
+    const parts: RawPart[] = [];
     try {
-      const placeholders = messageIds.map(() => '?').join(',');
-      const stmt = this.db.prepare(`
-        SELECT id, message_id, session_id, data
-        FROM part
-        WHERE message_id IN (${placeholders})
-      `);
-
-      stmt.bind(messageIds);
-
-      const parts: RawPart[] = [];
-
-      while (stmt.step()) {
-        const row = stmt.getAsObject() as { id: string; message_id: string; session_id: string; data: string };
-        try {
-          const d = JSON.parse(row.data as string);
-          const partType = d.type ?? 'unknown';
-
-          if (partType === 'tool') {
-            const toolName = d.tool ?? 'unknown';
-            const state = d.state ?? {};
-            const input = state.input ?? {};
-
-            parts.push({
-              id: String(row.id),
-              messageId: String(row.message_id),
-              type: 'tool-call',
-              name: toolName,
-              text: typeof input.command === 'string' ? input.command : '',
-              metadata: {
-                status: state.status,
-                callID: d.callID,
-              },
-            });
-          } else if (partType === 'step-finish') {
-            parts.push({
-              id: String(row.id),
-              messageId: String(row.message_id),
-              type: 'step-finish',
-              name: '',
-              text: '',
-              metadata: {
-                tokens: d.tokens,
-                cost: d.cost,
-                reason: d.reason,
-              },
-            });
-          }
-        } catch {
-          continue;
+      for (let start = 0; start < messageIds.length; start += ID_CHUNK) {
+        const ids = messageIds.slice(start, start + ID_CHUNK);
+        const rows = this.db.query(`
+          SELECT id, message_id,
+                 json_extract(data, '$.tool') AS tool,
+                 json_extract(data, '$.state.input.command') AS command
+          FROM part
+          WHERE message_id IN (${ids.map(() => '?').join(',')})
+            AND json_valid(data) AND json_extract(data, '$.type') = 'tool'
+        `, ids);
+        for (const row of rows) {
+          parts.push({
+            id: String(row.id),
+            messageId: String(row.message_id),
+            type: 'tool-call',
+            name: String(row.tool ?? 'unknown'),
+            text: typeof row.command === 'string' ? row.command : '',
+          });
         }
       }
-      stmt.free();
       return parts;
     } catch {
-      return [];
+      return parts;
     }
   }
 }

@@ -11,6 +11,7 @@
   },
   "files": [
     "dist/",
+    "data/",
     "package.json",
     "README.md",
     "LICENSE",
@@ -24,6 +25,7 @@
     "lint": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
     "test": "npm run build && node --test",
+    "update-prices": "npm run build && node scripts/update-prices.mjs",
     "prepack": "npm test"
   },
   "keywords": [
